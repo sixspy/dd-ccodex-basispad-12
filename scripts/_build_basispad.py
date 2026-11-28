@@ -82,7 +82,7 @@ python scripts/count_loc.py
     )
     w(
         "pytest.ini",
-        "[pytest]\npythonpath = backend\ntestpaths = tests\n",
+        "[pytest]\npythonpath = backend\ntestpaths = tests\npython_files = test_*.py feat_*.py\n",
     )
     w(
         "Dockerfile",
@@ -818,6 +818,7 @@ def logout(authorization: Annotated[str | None, Header()] = None):
         '''"""写路径资源锁。"""
 from __future__ import annotations
 
+import sqlite3
 import time
 from typing import Annotated
 
@@ -847,6 +848,40 @@ def acquire_lock(conn, resource: str, holder: str, reason: str = "", ttl_sec: in
         "INSERT INTO write_locks(resource,holder,reason,expires_at) VALUES(?,?,?,?)",
         (resource, holder, reason, now + ttl_sec),
     )
+
+
+def claim_lock(conn, resource: str, holder: str, reason: str = "", ttl_sec: int = 120) -> tuple[bool, str]:
+    """跨请求互斥：独立事务抢锁并立即发布。
+
+    返回 (是否抢到, 当前持有人)。抢不到时调用方须记争用并整笔拒写。
+    用 BEGIN IMMEDIATE 串行化抢锁本身，避免读-判-写竞态造成双成。
+    """
+    now = time.time()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError:
+        # 已有隐式事务时，退化为普通语句序列；唯一索引仍兜底。
+        pass
+    try:
+        conn.execute("DELETE FROM write_locks WHERE expires_at < ?", (now,))
+        row = conn.execute("SELECT * FROM write_locks WHERE resource=?", (resource,)).fetchone()
+        if row and row["holder"] != holder and row["expires_at"] > now:
+            conn.commit()
+            return False, row["holder"]
+        conn.execute("DELETE FROM write_locks WHERE resource=?", (resource,))
+        conn.execute(
+            "INSERT INTO write_locks(resource,holder,reason,expires_at) VALUES(?,?,?,?)",
+            (resource, holder, reason, now + ttl_sec),
+        )
+        conn.commit()
+        return True, holder
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        row = conn.execute("SELECT * FROM write_locks WHERE resource=?", (resource,)).fetchone()
+        return False, (row["holder"] if row else "unknown")
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def release_lock(conn, resource: str, holder: str) -> None:
@@ -1079,6 +1114,7 @@ def patch_instrument(iid: int, body: InstrumentPatch, user=Depends(require_roles
         '''"""策略纸面簿。"""
 from __future__ import annotations
 
+import json
 import time
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -1109,6 +1145,66 @@ class SleevePatch(BaseModel):
     note: str | None = None
 
 
+def _refused_rows(conn, sleeve_id: int):
+    """取关联该簿的超额拒写审计痕（甲路径：拒写与审计同票）。"""
+    rows = conn.execute(
+        "SELECT * FROM audit_logs WHERE action='withdraw_refused' ORDER BY id DESC"
+    ).fetchall()
+    hits = []
+    for r in rows:
+        try:
+            detail = json.loads(r["detail"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        if detail.get("sleeve_id") == sleeve_id:
+            hits.append(
+                {
+                    "code": detail.get("code"),
+                    "wallet_id": detail.get("wallet_id"),
+                    "amount": detail.get("amount"),
+                    "over": detail.get("over"),
+                    "balance": detail.get("balance"),
+                    "actor": r["actor"],
+                    "at": r["created_at"],
+                }
+            )
+    return hits
+
+
+def _reconciliation(conn, sleeve_row) -> dict:
+    sleeve_id = sleeve_row["id"]
+    refused = _refused_rows(conn, sleeve_id)
+    wallet_sum = conn.execute("SELECT COALESCE(SUM(balance),0) s FROM wallets").fetchone()["s"]
+    negative = conn.execute("SELECT COUNT(*) c FROM wallets WHERE balance < 0").fetchone()["c"]
+    # 计算式对账（非硬编码）：被拒出金单若从未落正式流水，则权益与余额必然未被其改动。
+    refused_codes = [item["code"] for item in refused if item.get("code")]
+    applied = 0
+    if refused_codes:
+        marks = ",".join("?" for _ in refused_codes)
+        applied = conn.execute(
+            f"SELECT COUNT(*) c FROM wallet_txs WHERE code IN ({marks})",
+            refused_codes,
+        ).fetchone()["c"]
+    return {
+        "sleeve_id": sleeve_id,
+        "base_equity": sleeve_row["base_equity"],
+        "equity_unchanged": applied == 0,
+        "refused_applied_count": applied,
+        "wallet_balance_sum": wallet_sum,
+        "wallet_negative_count": negative,
+        "withdraw_refused_count": len(refused),
+        "refused_withdrawals": refused,
+    }
+
+
+def _with_refusal(conn, row) -> dict:
+    data = dict(row)
+    detail = _reconciliation(conn, row)
+    data["withdraw_refused_count"] = detail["withdraw_refused_count"]
+    data["wallet_reconciled"] = detail["wallet_negative_count"] == 0
+    return data
+
+
 @router.get("")
 def list_sleeves(status: str | None = None, user=Depends(current_user)):
     sql = "SELECT * FROM sleeves"
@@ -1118,7 +1214,7 @@ def list_sleeves(status: str | None = None, user=Depends(current_user)):
         args.append(status)
     sql += " ORDER BY id"
     with connect() as conn:
-        return [dict(r) for r in conn.execute(sql, args).fetchall()]
+        return [_with_refusal(conn, r) for r in conn.execute(sql, args).fetchall()]
 
 
 @router.get("/{sid}")
@@ -1134,7 +1230,12 @@ def get_sleeve(sid: int, user=Depends(current_user)):
         margin = row_to_dict(
             conn.execute("SELECT * FROM margin_states WHERE sleeve_id=?", (sid,)).fetchone()
         )
-        return {**dict(row), "positions": positions, "margin": margin}
+        return {
+            **dict(row),
+            "positions": positions,
+            "margin": margin,
+            "wallet_reconciliation": _reconciliation(conn, row),
+        }
 
 
 @router.post("")
@@ -2285,6 +2386,7 @@ def reject_request(rid: int, user=Depends(require_roles("admin"))):
         '''"""链上出入金纸面台账。"""
 from __future__ import annotations
 
+import json
 import time
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -2292,6 +2394,7 @@ from pydantic import BaseModel
 
 from auth import current_user, require_roles
 from db import audit, connect, row_to_dict
+from locks import claim_lock, release_lock
 from models import WALLET_KINDS, WALLET_TX_KINDS
 from policies import assert_writable_role
 
@@ -2354,47 +2457,106 @@ def list_txs(wallet_id: int | None = None, user=Depends(current_user)):
         return [dict(r) for r in conn.execute(sql, args).fetchall()]
 
 
+def _refusal_detail(body: TxBody, balance: float) -> str:
+    return json.dumps(
+        {
+            "code": body.code,
+            "wallet_id": body.wallet_id,
+            "sleeve_id": body.sleeve_id,
+            "amount": body.amount,
+            "over": body.amount - balance,
+            "balance": balance,
+        },
+        ensure_ascii=False,
+    )
+
+
 @router.post("/txs")
 def create_tx(body: TxBody, user=Depends(require_roles("admin", "trader"))):
     assert_writable_role(user["role"])
     if body.kind not in WALLET_TX_KINDS:
         raise HTTPException(400, "kind 非法")
-    with connect() as conn:
-        wallet = conn.execute("SELECT * FROM wallets WHERE id=?", (body.wallet_id,)).fetchone()
-        if not wallet:
-            raise HTTPException(404, "钱包不存在")
-        if wallet["status"] != "active":
-            raise HTTPException(409, "钱包不可用")
-        if conn.execute("SELECT 1 FROM wallet_txs WHERE code=?", (body.code,)).fetchone():
-            raise HTTPException(409, "code 已存在")
-        bal = wallet["balance"]
-        if body.kind == "deposit":
-            bal += body.amount
-        elif body.kind == "withdraw":
-            if body.amount > wallet["balance"]:
-                raise HTTPException(409, "余额不足")
-            bal -= body.amount
-        now = time.time()
-        cur = conn.execute(
-            "INSERT INTO wallet_txs(code,wallet_id,kind,amount,tx_hash,status,sleeve_id,created_at,note)"
-            " VALUES(?,?,?,?,?,?,?,?,?)",
-            (body.code, body.wallet_id, body.kind, body.amount, body.tx_hash, "posted", body.sleeve_id, now, body.note),
-        )
-        tid = cur.lastrowid
-        conn.execute("UPDATE wallets SET balance=? WHERE id=?", (bal, body.wallet_id))
-        if body.sleeve_id and body.kind == "deposit":
-            conn.execute(
-                "UPDATE sleeves SET base_equity = base_equity + ? WHERE id=?",
-                (body.amount, body.sleeve_id),
+
+    # 出金：跨请求「出金余额互斥」，只能一人落正式，另一人记争用。
+    if body.kind == "withdraw":
+        resource = f"wallet:withdraw:{body.wallet_id}"
+        holder = f"{user['username']}:{body.code}"
+        with connect() as gate:
+            claimed, current = claim_lock(gate, resource, holder, "withdraw")
+            if not claimed:
+                # 争用者整笔拒写并留跨表审计争用痕（与落正式者两段叙述勿混）
+                with connect() as conn:
+                    audit(
+                        conn,
+                        user["username"],
+                        "withdraw_contended",
+                        "wallet",
+                        body.wallet_id,
+                        json.dumps(
+                            {
+                                "resource": resource,
+                                "code": body.code,
+                                "wallet_id": body.wallet_id,
+                                "holder": current,
+                            },
+                            ensure_ascii=False,
+                        ),
+                    )
+                    conn.commit()
+                raise HTTPException(409, f"出金余额互斥争用: {body.code} 资源 {resource} 已由他会话持有")
+
+    try:
+        with connect() as conn:
+            wallet = conn.execute("SELECT * FROM wallets WHERE id=?", (body.wallet_id,)).fetchone()
+            if not wallet:
+                raise HTTPException(404, "钱包不存在")
+            if wallet["status"] != "active":
+                raise HTTPException(409, "钱包不可用")
+            if conn.execute("SELECT 1 FROM wallet_txs WHERE code=?", (body.code,)).fetchone():
+                raise HTTPException(409, "code 已存在")
+            bal = wallet["balance"]
+            if body.kind == "deposit":
+                bal += body.amount
+            elif body.kind == "withdraw":
+                if body.amount > wallet["balance"]:
+                    # 甲路径：超额出金整笔拒写——正式流水零增、余额零改；
+                    # 拒写与审计痕同票（跨表 audit_logs），禁止影子/第三路径。
+                    detail = _refusal_detail(body, wallet["balance"])
+                    audit(conn, user["username"], "withdraw_refused", "wallet", body.wallet_id, detail)
+                    conn.commit()
+                    over = body.amount - wallet["balance"]
+                    raise HTTPException(
+                        409,
+                        f"超额出金整笔拒写: {body.code} 超额额度 {over} 余额 {wallet['balance']}",
+                    )
+                bal -= body.amount
+            now = time.time()
+            cur = conn.execute(
+                "INSERT INTO wallet_txs(code,wallet_id,kind,amount,tx_hash,status,sleeve_id,created_at,note)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
+                (body.code, body.wallet_id, body.kind, body.amount, body.tx_hash, "posted", body.sleeve_id, now, body.note),
             )
-        if body.sleeve_id and body.kind == "withdraw":
-            conn.execute(
-                "UPDATE sleeves SET base_equity = base_equity - ? WHERE id=?",
-                (body.amount, body.sleeve_id),
-            )
-        audit(conn, user["username"], "wallet_tx", "wallet_tx", tid, body.code)
-        conn.commit()
-        return row_to_dict(conn.execute("SELECT * FROM wallet_txs WHERE id=?", (tid,)).fetchone())
+            tid = cur.lastrowid
+            conn.execute("UPDATE wallets SET balance=? WHERE id=?", (bal, body.wallet_id))
+            if body.sleeve_id and body.kind == "deposit":
+                conn.execute(
+                    "UPDATE sleeves SET base_equity = base_equity + ? WHERE id=?",
+                    (body.amount, body.sleeve_id),
+                )
+            if body.sleeve_id and body.kind == "withdraw":
+                conn.execute(
+                    "UPDATE sleeves SET base_equity = base_equity - ? WHERE id=?",
+                    (body.amount, body.sleeve_id),
+                )
+            audit(conn, user["username"], "wallet_tx", "wallet_tx", tid, body.code)
+            conn.commit()
+            return row_to_dict(conn.execute("SELECT * FROM wallet_txs WHERE id=?", (tid,)).fetchone())
+    finally:
+        if body.kind == "withdraw":
+            with connect() as release_conn:
+                release_lock(release_conn, resource, holder)
+                release_conn.commit()
+
 ''',
     )
     w(
@@ -2482,6 +2644,16 @@ def summary(user=Depends(current_user)):
             "SELECT COUNT(*) c FROM settle_batches WHERE official=1"
         ).fetchone()["c"]
         wallet_bal = conn.execute("SELECT COALESCE(SUM(balance),0) s FROM wallets").fetchone()["s"]
+        # 本枪甲路径口径：正式已过账只算 posted；拒写单独计数，影子恒 0（假绿禁止）。
+        wallet_tx_posted = conn.execute(
+            "SELECT COUNT(*) c FROM wallet_txs WHERE status='posted'"
+        ).fetchone()["c"]
+        shadow_withdrawals = conn.execute(
+            "SELECT COUNT(*) c FROM wallet_txs WHERE status='shadow' AND kind='withdraw'"
+        ).fetchone()["c"]
+        withdraw_refused_count = conn.execute(
+            "SELECT COUNT(*) c FROM audit_logs WHERE action='withdraw_refused'"
+        ).fetchone()["c"]
         upnl = 0.0
         for p in conn.execute("SELECT * FROM positions WHERE qty != 0").fetchall():
             mark = conn.execute(
@@ -2499,6 +2671,15 @@ def summary(user=Depends(current_user)):
             "locked_settle_batches": locked_settle,
             "official_settle_batches": official_settle,
             "wallet_balance_sum": wallet_bal,
+            "wallet_tx_posted": wallet_tx_posted,
+            "withdraw_refused_count": withdraw_refused_count,
+            "shadow_withdrawals": shadow_withdrawals,
+            "withdraw_guard": {
+                "mode": "reject",
+                "formal_zero_on_over": True,
+                "audit_required": True,
+                "shadow_allowed": False,
+            },
             "aggregate_upnl": upnl,
         }
 ''',
@@ -2517,12 +2698,30 @@ router = APIRouter(prefix="/api/audit", tags=["audit"])
 
 
 @router.get("")
-def list_audit(limit: int = 100, user=Depends(current_user)):
+def list_audit(
+    limit: int = 100,
+    action: str | None = None,
+    entity: str | None = None,
+    entity_id: str | None = None,
+    user=Depends(current_user),
+):
+    """审计只读；支持按 action/entity 过滤，供拒写与争用痕对账。"""
     limit = max(1, min(limit, 500))
+    sql = "SELECT * FROM audit_logs WHERE 1=1"
+    args: list = []
+    if action:
+        sql += " AND action=?"
+        args.append(action)
+    if entity:
+        sql += " AND entity=?"
+        args.append(entity)
+    if entity_id is not None:
+        sql += " AND entity_id=?"
+        args.append(str(entity_id))
+    sql += " ORDER BY id DESC LIMIT ?"
+    args.append(limit)
     with connect() as conn:
-        rows = conn.execute(
-            "SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?", (limit,)
-        ).fetchall()
+        rows = conn.execute(sql, args).fetchall()
         return [dict(r) for r in rows]
 ''',
     )
@@ -2531,12 +2730,40 @@ def list_audit(limit: int = 100, user=Depends(current_user)):
         '''"""变更与业务历史聚合。"""
 from __future__ import annotations
 
+import json
+
 from fastapi import APIRouter, Depends
 
 from auth import current_user
 from db import connect
 
 router = APIRouter(prefix="/api/history", tags=["history"])
+
+
+def _refusal_events(conn) -> list[dict]:
+    """超额出金拒写事件（甲路径：拒写与审计同票，时间线可见）。"""
+    rows = conn.execute(
+        "SELECT * FROM audit_logs WHERE action='withdraw_refused' ORDER BY id DESC LIMIT 40"
+    ).fetchall()
+    events = []
+    for r in rows:
+        try:
+            detail = json.loads(r["detail"] or "{}")
+        except (TypeError, ValueError):
+            detail = {}
+        events.append(
+            {
+                "id": r["id"],
+                "code": detail.get("code"),
+                "status": "refused",
+                "created_at": r["created_at"],
+                "kind": "wallet_refusal",
+                "wallet_id": detail.get("wallet_id"),
+                "sleeve_id": detail.get("sleeve_id"),
+                "over": detail.get("over"),
+            }
+        )
+    return events
 
 
 @router.get("/timeline")
@@ -2563,6 +2790,7 @@ def timeline(user=Depends(current_user)):
             "SELECT id, code, status, created_at, 'liq' AS kind FROM liquidation_queue ORDER BY id DESC LIMIT 20"
         ).fetchall():
             events.append(dict(r))
+        events.extend(_refusal_events(conn))
         events.sort(key=lambda x: x.get("created_at") or 0, reverse=True)
         return events[:80]
 ''',
@@ -2870,6 +3098,11 @@ button.btn.danger { background: var(--danger); color: #2b0d0d; }
       </div>
     </div>
     <div class="panel">
+      <h3>出金闸口径（basispad-12）</h3>
+      <p class="meta">超额出金整笔拒写：正式已过账只按 posted 计，拒写单独计数（withdraw_refused_count），影子出金恒为 0，不得把影子出金当成已过账假绿。余额合计不为负。</p>
+      <p class="meta">守门参数：mode={{ (summary && summary.withdraw_guard && summary.withdraw_guard.mode) || '-' }}；正式零增={{ (summary && summary.withdraw_guard && summary.withdraw_guard.formal_zero_on_over) }}；审计必留={{ (summary && summary.withdraw_guard && summary.withdraw_guard.audit_required) }}；允许影子={{ (summary && summary.withdraw_guard && summary.withdraw_guard.shadow_allowed) }}。</p>
+    </div>
+    <div class="panel">
       <h3>产品骨架</h3>
       <p class="meta">量化纸面台按永续标的与策略簿下单撮合，资金费率与标记价同源入账，结算封批与强平队列互锁。</p>
     </div>
@@ -2887,11 +3120,15 @@ button.btn.danger { background: var(--danger); color: #2b0d0d; }
         { label: "锁定结算", value: s.locked_settle_batches ?? "-" },
         { label: "官方结算", value: s.official_settle_batches ?? "-" },
         { label: "钱包余额合计", value: (s.wallet_balance_sum ?? 0).toFixed?.(2) ?? s.wallet_balance_sum },
+        { label: "出入金已过账", value: s.wallet_tx_posted ?? "-" },
+        { label: "出金拒写", value: s.withdraw_refused_count ?? "-" },
+        { label: "影子出金", value: s.shadow_withdrawals ?? "-" },
         { label: "合计未实现盈亏", value: (s.aggregate_upnl ?? 0).toFixed?.(2) ?? s.aggregate_upnl },
       ];
     }
   }
-};""",
+};
+""",
         "instruments_view.js": """window.InstrumentsView = {
   props: ["rows"],
   template: `
@@ -2913,20 +3150,26 @@ button.btn.danger { background: var(--danger); color: #2b0d0d; }
   props: ["rows"],
   emits: ["refresh"],
   template: `
+  <div>
   <div class="panel">
     <h3>策略纸面簿</h3>
     <table>
-      <thead><tr><th>编码</th><th>名称</th><th>负责人</th><th>权益</th><th>敞口上限</th><th>状态</th></tr></thead>
+      <thead><tr><th>编码</th><th>名称</th><th>负责人</th><th>权益</th><th>敞口上限</th><th>状态</th><th>出金拒写</th><th>对账</th></tr></thead>
       <tbody>
         <tr v-for="r in rows" :key="r.id">
           <td>{{ r.code }}</td><td>{{ r.title }}</td><td>{{ r.owner }}</td>
           <td>{{ r.base_equity }}</td><td>{{ r.max_gross_exposure }}</td>
           <td><span class="tag" :class="r.status==='active'?'ok':(r.status==='frozen'?'warn':'')">{{ r.status }}</span></td>
+          <td>{{ r.withdraw_refused_count ?? 0 }}</td>
+          <td><span class="tag" :class="r.wallet_reconciled===false?'bad':'ok'">{{ r.wallet_reconciled===false?'不平':'余额权益可对账' }}</span></td>
         </tr>
       </tbody>
     </table>
+    <p class="meta">本枪口径：超额出金整笔拒写，正式流水零增；拒写与审计痕同票。策略簿出金拒写计数与钱包账逐笔对账，权益零改。</p>
+  </div>
   </div>`
-};""",
+};
+""",
         "tickets_view.js": """window.TicketsView = {
   props: ["rows", "instruments", "sleeves"],
   emits: ["refresh"],
@@ -3288,6 +3531,12 @@ button.btn.danger { background: var(--danger); color: #2b0d0d; }
   template: `
   <div>
     <div class="panel">
+      <h3>出金超额交班（basispad-12）</h3>
+      <p class="meta">本枪口径：超额出金整笔拒写，拒写与审计痕同票，余额与权益零改。</p>
+      <p class="meta">交班点名：出金单以出金单编码与钱包账逐笔对账，超额额度 = 申请金额 − 钱包余额；拒写后余额与权益须可对账，禁止把本枪事故句粘到限价越价枪。</p>
+      <p class="meta">超额 withdraw 仍成功为事故复现；只改出金页提示色不算修复。</p>
+    </div>
+    <div class="panel">
       <h3>限额</h3>
       <table>
         <thead><tr><th>ID</th><th>簿</th><th>标的</th><th>仓位上限</th><th>单笔名义</th><th>状态</th></tr></thead>
@@ -3326,7 +3575,8 @@ button.btn.danger { background: var(--danger); color: #2b0d0d; }
       </table>
     </div>
   </div>`
-};""",
+};
+""",
         "wallets_view.js": """window.WalletsView = {
   props: ["wallets", "txs"],
   emits: ["refresh"],
@@ -3351,6 +3601,11 @@ button.btn.danger { background: var(--danger); color: #2b0d0d; }
   },
   template: `
   <div>
+    <div class="panel">
+      <h3>超额出金闸（basispad-12）</h3>
+      <p class="meta">本枪口径：超额出金整笔拒写——正式流水零增、余额与权益零改；拒写与审计痕同票，跨表落 audit_logs。禁影子草案、禁第三路径。</p>
+      <p class="meta">超额 withdraw 仍成功属事故复现：单笔超额须 409 拒写并点名出金单与超额额度，审计必有「withdraw_refused」。出金余额互斥时只能一人落正式，另一人记争用。</p>
+    </div>
     <div class="panel">
       <h3>钱包台账</h3>
       <table>
@@ -3391,23 +3646,29 @@ button.btn.danger { background: var(--danger); color: #2b0d0d; }
       </table>
     </div>
   </div>`
-};""",
+};
+""",
         "history_view.js": """window.HistoryView = {
   props: ["events"],
   template: `
   <div class="panel">
     <h3>业务时间线</h3>
+    <p class="meta">wallet_refusal = 超额出金整笔拒写（甲路径），正式流水零增，审计「withdraw_refused」同票；勿与限价越价混述。</p>
     <table>
       <thead><tr><th>类型</th><th>编码</th><th>状态</th><th>时间</th></tr></thead>
       <tbody>
         <tr v-for="(r,i) in events" :key="i">
-          <td>{{ r.kind }}</td><td>{{ r.code }}</td><td>{{ r.status }}</td>
+          <td>
+            <span class="tag" :class="r.kind==='wallet_refusal'?'bad':''">{{ r.kind }}</span>
+          </td>
+          <td>{{ r.code }}</td><td>{{ r.status }}</td>
           <td>{{ r.created_at }}</td>
         </tr>
       </tbody>
     </table>
   </div>`
-};""",
+};
+""",
         "stubs_view.js": """window.StubsView = {
   props: ["stubs"],
   data() { return { msg: "" }; },

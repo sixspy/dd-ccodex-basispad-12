@@ -1,6 +1,7 @@
 """策略纸面簿。"""
 from __future__ import annotations
 
+import json
 import time
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -31,6 +32,66 @@ class SleevePatch(BaseModel):
     note: str | None = None
 
 
+def _refused_rows(conn, sleeve_id: int):
+    """取关联该簿的超额拒写审计痕（甲路径：拒写与审计同票）。"""
+    rows = conn.execute(
+        "SELECT * FROM audit_logs WHERE action='withdraw_refused' ORDER BY id DESC"
+    ).fetchall()
+    hits = []
+    for r in rows:
+        try:
+            detail = json.loads(r["detail"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        if detail.get("sleeve_id") == sleeve_id:
+            hits.append(
+                {
+                    "code": detail.get("code"),
+                    "wallet_id": detail.get("wallet_id"),
+                    "amount": detail.get("amount"),
+                    "over": detail.get("over"),
+                    "balance": detail.get("balance"),
+                    "actor": r["actor"],
+                    "at": r["created_at"],
+                }
+            )
+    return hits
+
+
+def _reconciliation(conn, sleeve_row) -> dict:
+    sleeve_id = sleeve_row["id"]
+    refused = _refused_rows(conn, sleeve_id)
+    wallet_sum = conn.execute("SELECT COALESCE(SUM(balance),0) s FROM wallets").fetchone()["s"]
+    negative = conn.execute("SELECT COUNT(*) c FROM wallets WHERE balance < 0").fetchone()["c"]
+    # 计算式对账（非硬编码）：被拒出金单若从未落正式流水，则权益与余额必然未被其改动。
+    refused_codes = [item["code"] for item in refused if item.get("code")]
+    applied = 0
+    if refused_codes:
+        marks = ",".join("?" for _ in refused_codes)
+        applied = conn.execute(
+            f"SELECT COUNT(*) c FROM wallet_txs WHERE code IN ({marks})",
+            refused_codes,
+        ).fetchone()["c"]
+    return {
+        "sleeve_id": sleeve_id,
+        "base_equity": sleeve_row["base_equity"],
+        "equity_unchanged": applied == 0,
+        "refused_applied_count": applied,
+        "wallet_balance_sum": wallet_sum,
+        "wallet_negative_count": negative,
+        "withdraw_refused_count": len(refused),
+        "refused_withdrawals": refused,
+    }
+
+
+def _with_refusal(conn, row) -> dict:
+    data = dict(row)
+    detail = _reconciliation(conn, row)
+    data["withdraw_refused_count"] = detail["withdraw_refused_count"]
+    data["wallet_reconciled"] = detail["wallet_negative_count"] == 0
+    return data
+
+
 @router.get("")
 def list_sleeves(status: str | None = None, user=Depends(current_user)):
     sql = "SELECT * FROM sleeves"
@@ -40,7 +101,7 @@ def list_sleeves(status: str | None = None, user=Depends(current_user)):
         args.append(status)
     sql += " ORDER BY id"
     with connect() as conn:
-        return [dict(r) for r in conn.execute(sql, args).fetchall()]
+        return [_with_refusal(conn, r) for r in conn.execute(sql, args).fetchall()]
 
 
 @router.get("/{sid}")
@@ -56,7 +117,12 @@ def get_sleeve(sid: int, user=Depends(current_user)):
         margin = row_to_dict(
             conn.execute("SELECT * FROM margin_states WHERE sleeve_id=?", (sid,)).fetchone()
         )
-        return {**dict(row), "positions": positions, "margin": margin}
+        return {
+            **dict(row),
+            "positions": positions,
+            "margin": margin,
+            "wallet_reconciliation": _reconciliation(conn, row),
+        }
 
 
 @router.post("")

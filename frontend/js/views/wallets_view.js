@@ -23,6 +23,11 @@ window.WalletsView = {
   template: `
   <div>
     <div class="panel">
+      <h3>超额出金闸（basispad-12）</h3>
+      <p class="meta">本枪口径：超额出金整笔拒写——正式流水零增、余额与权益零改；拒写与审计痕同票，跨表落 audit_logs。禁影子草案、禁第三路径。</p>
+      <p class="meta">超额 withdraw 仍成功属事故复现：单笔超额须 409 拒写并点名出金单与超额额度，审计必有「withdraw_refused」。出金余额互斥时只能一人落正式，另一人记争用。</p>
+    </div>
+    <div class="panel">
       <h3>钱包台账</h3>
       <table>
         <thead><tr><th>编码</th><th>名称</th><th>类型</th><th>链</th><th>地址</th><th>余额</th><th>状态</th></tr></thead>

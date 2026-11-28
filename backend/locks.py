@@ -1,6 +1,7 @@
 """写路径资源锁。"""
 from __future__ import annotations
 
+import sqlite3
 import time
 from typing import Annotated
 
@@ -30,6 +31,40 @@ def acquire_lock(conn, resource: str, holder: str, reason: str = "", ttl_sec: in
         "INSERT INTO write_locks(resource,holder,reason,expires_at) VALUES(?,?,?,?)",
         (resource, holder, reason, now + ttl_sec),
     )
+
+
+def claim_lock(conn, resource: str, holder: str, reason: str = "", ttl_sec: int = 120) -> tuple[bool, str]:
+    """跨请求互斥：独立事务抢锁并立即发布。
+
+    返回 (是否抢到, 当前持有人)。抢不到时调用方须记争用并整笔拒写。
+    用 BEGIN IMMEDIATE 串行化抢锁本身，避免读-判-写竞态造成双成。
+    """
+    now = time.time()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError:
+        # 已有隐式事务时，退化为普通语句序列；唯一索引仍兜底。
+        pass
+    try:
+        conn.execute("DELETE FROM write_locks WHERE expires_at < ?", (now,))
+        row = conn.execute("SELECT * FROM write_locks WHERE resource=?", (resource,)).fetchone()
+        if row and row["holder"] != holder and row["expires_at"] > now:
+            conn.commit()
+            return False, row["holder"]
+        conn.execute("DELETE FROM write_locks WHERE resource=?", (resource,))
+        conn.execute(
+            "INSERT INTO write_locks(resource,holder,reason,expires_at) VALUES(?,?,?,?)",
+            (resource, holder, reason, now + ttl_sec),
+        )
+        conn.commit()
+        return True, holder
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        row = conn.execute("SELECT * FROM write_locks WHERE resource=?", (resource,)).fetchone()
+        return False, (row["holder"] if row else "unknown")
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def release_lock(conn, resource: str, holder: str) -> None:

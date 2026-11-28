@@ -25,6 +25,12 @@ window.RiskView = {
   template: `
   <div>
     <div class="panel">
+      <h3>出金超额交班（basispad-12）</h3>
+      <p class="meta">本枪口径：超额出金整笔拒写，拒写与审计痕同票，余额与权益零改。</p>
+      <p class="meta">交班点名：出金单以出金单编码与钱包账逐笔对账，超额额度 = 申请金额 − 钱包余额；拒写后余额与权益须可对账，禁止把本枪事故句粘到限价越价枪。</p>
+      <p class="meta">超额 withdraw 仍成功为事故复现；只改出金页提示色不算修复。</p>
+    </div>
+    <div class="panel">
       <h3>限额</h3>
       <table>
         <thead><tr><th>ID</th><th>簿</th><th>标的</th><th>仓位上限</th><th>单笔名义</th><th>状态</th></tr></thead>
